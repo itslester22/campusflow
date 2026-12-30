@@ -1,0 +1,16 @@
+{
+  "functions": {
+    "api/anti-cheat.ts": {
+      "maxDuration": 30
+    },
+    "api/onboarding.ts": {
+      "maxDuration": 30
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}

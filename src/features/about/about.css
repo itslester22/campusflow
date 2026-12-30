@@ -1,0 +1,134 @@
+.about-page {
+  width: 100%;
+  max-width: 900px;
+  margin: 12px auto 32px;
+  padding: clamp(24px, 4vw, 48px);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.about-heading {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  padding-bottom: 32px;
+}
+
+.about-school-seal {
+  width: 96px;
+  height: 96px;
+  flex: 0 0 auto;
+  object-fit: contain;
+}
+
+.about-page .about-label {
+  display: block;
+  color: var(--ink-soft);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.about-heading h1 {
+  max-width: 510px;
+  margin: 8px 0 12px;
+  font-family: var(--font-display);
+  font-size: clamp(28px, 3.2vw, 40px);
+  font-weight: 500;
+  letter-spacing: -.025em;
+  line-height: 1.12;
+  text-wrap: balance;
+}
+
+.about-description {
+  max-width: 480px;
+  color: var(--ink-soft);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.about-authorship {
+  padding-top: 32px;
+  border-top: 1px solid var(--border);
+}
+
+.about-developer-name {
+  margin-top: 6px;
+  font-size: clamp(22px, 2.4vw, 28px);
+  font-weight: 750;
+  letter-spacing: -.025em;
+  line-height: 1.35;
+}
+
+.about-credits {
+  display: grid;
+  gap: 18px;
+  margin-top: 30px;
+}
+
+.about-credit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 24px;
+  row-gap: 4px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.about-credit dt { color: var(--ink-soft); }
+.about-credit dd { margin: 0; font-weight: 650; }
+
+.about-versions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 28px;
+  margin-top: 36px;
+  padding-top: 26px;
+  border-top: 1px solid var(--border);
+}
+
+.about-app-version { display: grid; gap: 5px; }
+
+.about-version-number {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.about-security-version { display: flex; align-items: center; gap: 14px; }
+.about-security-version img { width: 48px; height: 48px; object-fit: contain; }
+.about-security-version > div { padding-left: 14px; border-left: 1px solid var(--border-strong); }
+
+.about-security-name {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.about-security-name strong {
+  color: #bb1025;
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: .035em;
+}
+
+.about-security-version p { margin-top: 3px; color: var(--ink-soft); font-size: 12px; }
+[data-theme='dark'] .about-security-name strong { color: #ffb0b8; }
+
+@media (max-width: 640px) {
+  .about-page { margin-top: 0; padding: 26px 22px; }
+  .about-heading { align-items: flex-start; flex-direction: column; gap: 18px; padding-bottom: 26px; }
+  .about-school-seal { width: 72px; height: 72px; }
+  .about-authorship { padding-top: 26px; }
+  .about-credit { grid-template-columns: minmax(0, 1fr); }
+  .about-credits { gap: 20px; margin-top: 26px; }
+  .about-versions { align-items: flex-start; flex-direction: column; margin-top: 28px; }
+}

@@ -1,0 +1,654 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Helpers ----------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.globalRole == 'SUPER_ADMIN' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.disabled != true;
+    }
+
+    // Deterministic membership doc id: {userId}__{organizationId}
+    function membershipId(uid, orgId) {
+      return uid + '__' + orgId;
+    }
+
+    function getMembership(orgId) {
+      return get(/databases/$(database)/documents/memberships/$(membershipId(request.auth.uid, orgId))).data;
+    }
+
+    function isMemberOf(orgId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/memberships/$(membershipId(request.auth.uid, orgId))) &&
+        getMembership(orgId).status == 'ACTIVE';
+    }
+
+    function hasOrgPerm(orgId, perm) {
+      return isSignedIn() && isMemberOf(orgId) && (
+        getMembership(orgId).role == 'ADMIN' ||
+        getMembership(orgId).permissions.hasAny([perm])
+      );
+    }
+
+    function canManageAttendance(orgId) {
+      return isSuperAdmin() ||
+        (orgId is string && hasOrgPerm(orgId, 'manageAttendance'));
+    }
+
+    function canPublishOrgPosts(orgId) {
+      return isSignedIn() && isMemberOf(orgId) && (
+        getMembership(orgId).role == 'ADMIN' ||
+        getMembership(orgId).role == 'MODERATOR' ||
+        getMembership(orgId).permissions.hasAny(['createPost'])
+      );
+    }
+
+    function canModerateOrgPosts(orgId) {
+      return isSignedIn() && isMemberOf(orgId) && (
+        getMembership(orgId).role == 'ADMIN' ||
+        getMembership(orgId).role == 'MODERATOR' ||
+        getMembership(orgId).permissions.hasAny(['moderatePosts'])
+      );
+    }
+
+    function notDisabled() {
+      return isSignedIn() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.disabled != true;
+    }
+
+    function isGlobalDoc() {
+      return resource.data.organizationId == null || resource.data.organizationId == 'global';
+    }
+
+    // ---------- Users ----------
+    match /users/{userId} {
+      allow get, list: if isSignedIn() && notDisabled();
+      // Self-service profiles are created only by the token-verified Vercel
+      // onboarding endpoint. This prevents a raw client from bypassing the
+      // required student and organization enrollment checks.
+      allow create: if isSuperAdmin();
+      allow update: if (
+        (isSignedIn() && request.auth.uid == userId &&
+          // users can edit their own profile fields but not their global role or disabled flag
+          request.resource.data.globalRole == resource.data.globalRole &&
+          request.resource.data.disabled == resource.data.disabled &&
+          request.resource.data.get('studentId', null) == resource.data.get('studentId', null) &&
+          request.resource.data.get('studentIdCanonical', null) == resource.data.get('studentIdCanonical', null) &&
+          request.resource.data.get('collegeId', null) == resource.data.get('collegeId', null)) ||
+        isSuperAdmin()
+      );
+      allow delete: if isSuperAdmin();
+    }
+
+    // ---------- Colleges ----------
+    match /colleges/{collegeId} {
+      allow read: if isSignedIn();
+      allow write: if isSuperAdmin();
+    }
+
+    // ---------- Organizations ----------
+    match /organizations/{orgId} {
+      allow read: if isSignedIn();
+      allow create: if isSuperAdmin();
+      allow update: if isSuperAdmin() ||
+        (isMemberOf(orgId) && hasOrgPerm(orgId, 'manageOrganization'));
+      allow delete: if isSuperAdmin();
+    }
+
+    // ---------- Memberships ----------
+    match /memberships/{mid} {
+      allow read: if isSignedIn() &&
+        (resource.data.userId == request.auth.uid ||
+         isSuperAdmin() ||
+         (resource.data.organizationId is string && isMemberOf(resource.data.organizationId)));
+      allow create: if isSuperAdmin() ||
+        (request.resource.data.organizationId is string &&
+          hasOrgPerm(request.resource.data.organizationId, 'manageMembers'));
+      allow update: if isSuperAdmin() ||
+        (resource.data.organizationId is string &&
+          (hasOrgPerm(resource.data.organizationId, 'manageMembers') ||
+           hasOrgPerm(resource.data.organizationId, 'manageRoles') ||
+           hasOrgPerm(resource.data.organizationId, 'managePermissions')));
+      allow delete: if isSuperAdmin() ||
+        (resource.data.organizationId is string &&
+          hasOrgPerm(resource.data.organizationId, 'manageMembers'));
+    }
+
+    // ---------- Roles (permission sets, scoped per organization) ----------
+    match /roles/{roleId} {
+      allow read: if isSignedIn();
+      allow create: if isSuperAdmin() ||
+        (request.resource.data.organizationId is string &&
+          (hasOrgPerm(request.resource.data.organizationId, 'manageRoles') ||
+           hasOrgPerm(request.resource.data.organizationId, 'managePermissions')));
+      allow update, delete: if isSuperAdmin() ||
+        (resource.data.organizationId is string &&
+          (hasOrgPerm(resource.data.organizationId, 'manageRoles') ||
+           hasOrgPerm(resource.data.organizationId, 'managePermissions')));
+    }
+
+    // ---------- Posts ----------
+    match /posts/{postId} {
+      function canViewPost() {
+        return isSuperAdmin() || isGlobalDoc() || isMemberOf(resource.data.organizationId);
+      }
+
+      function validPostLikeUpdate() {
+        let beforeLikes = resource.data.get('likedBy', []);
+        let afterLikes = request.resource.data.get('likedBy', []);
+        let beforeCount = resource.data.get('likeCount', 0);
+        let afterCount = request.resource.data.get('likeCount', 0);
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likedBy', 'likeCount']) &&
+          afterLikes is list && afterCount is int && afterCount >= 0 && (
+            (!beforeLikes.hasAny([request.auth.uid]) &&
+              afterLikes.hasAll(beforeLikes) &&
+              afterLikes.hasAny([request.auth.uid]) &&
+              afterLikes.size() == beforeLikes.size() + 1 &&
+              afterCount == beforeCount + 1) ||
+            (beforeLikes.hasAny([request.auth.uid]) &&
+              beforeLikes.hasAll(afterLikes) &&
+              !afterLikes.hasAny([request.auth.uid]) &&
+              afterLikes.size() == beforeLikes.size() - 1 &&
+              afterCount == beforeCount - 1)
+          );
+      }
+
+      function validCommentCountUpdate() {
+        let beforeCount = resource.data.get('commentCount', 0);
+        let afterCount = request.resource.data.get('commentCount', 0);
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['commentCount']) &&
+          afterCount is int && afterCount >= 0 &&
+          (afterCount == beforeCount + 1 || afterCount == beforeCount - 1);
+      }
+
+      allow read: if isSignedIn() && notDisabled() && (
+        canViewPost()
+      );
+      allow create: if isSignedIn() && notDisabled() && (
+        ((request.resource.data.organizationId == 'global' || request.resource.data.organizationId == null) && isSuperAdmin()) ||
+        (request.resource.data.organizationId is string && request.resource.data.organizationId != 'global' &&
+          canPublishOrgPosts(request.resource.data.organizationId))
+      );
+      allow update: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        (resource.data.authorId == request.auth.uid && !isGlobalDoc() && canPublishOrgPosts(resource.data.organizationId)) ||
+        (!isGlobalDoc() && hasOrgPerm(resource.data.organizationId, 'editPost')) ||
+        (canViewPost() && (validPostLikeUpdate() || validCommentCountUpdate()))
+      );
+      allow delete: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        resource.data.authorId == request.auth.uid ||
+        (!isGlobalDoc() && hasOrgPerm(resource.data.organizationId, 'deletePost'))
+      );
+
+      match /comments/{commentId} {
+        function parentOrg() {
+          return get(/databases/$(database)/documents/posts/$(postId)).data.organizationId;
+        }
+
+        function canViewParentPost() {
+          return isSuperAdmin() || parentOrg() == null || parentOrg() == 'global' || isMemberOf(parentOrg());
+        }
+
+        function validOwnerCommentEdit() {
+          return resource.data.authorId == request.auth.uid &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['content', 'updatedAt']) &&
+            request.resource.data.content is string &&
+            request.resource.data.content.size() > 0 &&
+            request.resource.data.content.size() <= 5000 &&
+            request.resource.data.updatedAt == request.time;
+        }
+
+        function validCommentLikeUpdate() {
+          let beforeLikes = resource.data.get('likedBy', []);
+          let afterLikes = request.resource.data.get('likedBy', []);
+          let beforeCount = resource.data.get('likeCount', 0);
+          let afterCount = request.resource.data.get('likeCount', 0);
+          return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likedBy', 'likeCount']) &&
+            afterLikes is list && afterCount is int && afterCount >= 0 && (
+              (!beforeLikes.hasAny([request.auth.uid]) &&
+                afterLikes.hasAll(beforeLikes) &&
+                afterLikes.hasAny([request.auth.uid]) &&
+                afterLikes.size() == beforeLikes.size() + 1 &&
+                afterCount == beforeCount + 1) ||
+              (beforeLikes.hasAny([request.auth.uid]) &&
+                beforeLikes.hasAll(afterLikes) &&
+                !afterLikes.hasAny([request.auth.uid]) &&
+                afterLikes.size() == beforeLikes.size() - 1 &&
+                afterCount == beforeCount - 1)
+            );
+        }
+
+        allow read: if isSignedIn() && notDisabled() && canViewParentPost();
+        allow create: if isSignedIn() && notDisabled() && request.resource.data.authorId == request.auth.uid &&
+          canViewParentPost() &&
+          request.resource.data.content is string &&
+          request.resource.data.content.size() > 0 &&
+          request.resource.data.content.size() <= 5000 &&
+          request.resource.data.get('likedBy', []).size() == 0 &&
+          request.resource.data.get('likeCount', 0) == 0;
+        allow update: if isSignedIn() && notDisabled() && canViewParentPost() &&
+          (validOwnerCommentEdit() || validCommentLikeUpdate());
+        allow delete: if isSignedIn() && notDisabled() && (
+          isSuperAdmin() ||
+          resource.data.authorId == request.auth.uid ||
+          (parentOrg() != null && parentOrg() != 'global' && hasOrgPerm(parentOrg(), 'moderatePosts'))
+        );
+      }
+    }
+
+    // ---------- Member post submissions ----------
+    // Regular members submit here. Only the author and organization content
+    // moderators can read the pending item; approval materializes a normal post.
+    match /postSubmissions/{submissionId} {
+      function validSubmissionCreate() {
+        return request.resource.data.organizationId is string &&
+          request.resource.data.organizationId != 'global' &&
+          isMemberOf(request.resource.data.organizationId) &&
+          request.resource.data.authorId == request.auth.uid &&
+          request.resource.data.status == 'PENDING' &&
+          request.resource.data.content is string &&
+          request.resource.data.content.size() > 0 &&
+          request.resource.data.content.size() <= 10000 &&
+          request.resource.data.get('title', '') is string &&
+          request.resource.data.get('title', '').size() <= 240 &&
+          request.resource.data.createdAt == request.time;
+      }
+
+      function validReviewUpdate() {
+        return resource.data.status == 'PENDING' &&
+          request.resource.data.status in ['APPROVED', 'REJECTED'] &&
+          request.resource.data.reviewedBy == request.auth.uid &&
+          request.resource.data.reviewedAt == request.time &&
+          request.resource.data.updatedAt == request.time &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status',
+            'publishedPostId',
+            'reviewedBy',
+            'reviewedByName',
+            'reviewedAt',
+            'reviewNote',
+            'updatedAt'
+          ]);
+      }
+
+      allow create: if isSignedIn() && notDisabled() && validSubmissionCreate();
+      allow get, list: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        resource.data.authorId == request.auth.uid ||
+        canModerateOrgPosts(resource.data.organizationId)
+      );
+      allow update: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() || canModerateOrgPosts(resource.data.organizationId)
+      ) && validReviewUpdate();
+      allow delete: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        canModerateOrgPosts(resource.data.organizationId) ||
+        (resource.data.authorId == request.auth.uid && resource.data.status == 'PENDING')
+      );
+    }
+
+    // ---------- Announcements ----------
+    match /announcements/{announcementId} {
+      allow read: if isSignedIn() && notDisabled() && (
+        resource.data.scope == 'GLOBAL' ||
+        (resource.data.scope == 'COLLEGE' && resource.data.collegeId == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.collegeId) ||
+        (resource.data.scope == 'ORG' && isMemberOf(resource.data.organizationId)) ||
+        isSuperAdmin()
+      );
+      allow create: if isSignedIn() && notDisabled() && (
+        ((request.resource.data.scope == 'GLOBAL' || request.resource.data.scope == 'COLLEGE') && isSuperAdmin()) ||
+        (request.resource.data.scope == 'ORG' && request.resource.data.organizationId is string &&
+          hasOrgPerm(request.resource.data.organizationId, 'createAnnouncement'))
+      );
+      allow update, delete: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        (resource.data.scope == 'ORG' && resource.data.organizationId is string &&
+          (resource.data.authorId == request.auth.uid ||
+           hasOrgPerm(resource.data.organizationId, 'editAnnouncement') ||
+           hasOrgPerm(resource.data.organizationId, 'deleteAnnouncement')))
+      );
+    }
+
+    // ---------- Events ----------
+    match /events/{eventId} {
+      allow read: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() || isGlobalDoc() || isMemberOf(resource.data.organizationId) ||
+        (resource.data.collegeId is string &&
+          resource.data.collegeId == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.collegeId)
+      );
+      allow create: if isSignedIn() && notDisabled() && (
+        ((request.resource.data.organizationId == 'global' || request.resource.data.organizationId == null) && isSuperAdmin()) ||
+        (request.resource.data.organizationId is string && request.resource.data.organizationId != 'global' &&
+          hasOrgPerm(request.resource.data.organizationId, 'createEvent'))
+      );
+      allow update: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        (!isGlobalDoc() && hasOrgPerm(resource.data.organizationId, 'editEvent')) ||
+        // Registrants may only move the registration counter by exactly ±1.
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['registeredCount']) &&
+         request.resource.data.registeredCount is number &&
+         request.resource.data.registeredCount >= 0 &&
+         request.resource.data.registeredCount in [resource.data.registeredCount + 1, resource.data.registeredCount - 1])
+      );
+      allow delete: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        (!isGlobalDoc() && hasOrgPerm(resource.data.organizationId, 'deleteEvent'))
+      );
+    }
+
+    // ---------- Event registrations ----------
+    match /registrations/{registrationId} {
+      allow read: if isSignedIn() && notDisabled() && (
+        resource.data.userId == request.auth.uid ||
+        isSuperAdmin() ||
+        (resource.data.organizationId is string && hasOrgPerm(resource.data.organizationId, 'manageRegistrations'))
+      );
+      // Admins must query registrations with both eventId and organizationId constraints.
+      allow create: if isSignedIn() && notDisabled() && (
+        request.resource.data.userId == request.auth.uid ||
+        (request.resource.data.organizationId is string && hasOrgPerm(request.resource.data.organizationId, 'manageRegistrations'))
+      );
+      allow update: if isSignedIn() && notDisabled() && (
+        resource.data.userId == request.auth.uid ||
+        isSuperAdmin() ||
+        (resource.data.organizationId is string && hasOrgPerm(resource.data.organizationId, 'manageRegistrations'))
+      );
+      allow delete: if isSignedIn() && notDisabled() && (
+        resource.data.userId == request.auth.uid ||
+        isSuperAdmin() ||
+        (resource.data.organizationId is string && hasOrgPerm(resource.data.organizationId, 'manageRegistrations'))
+      );
+    }
+
+    // ---------- Attendance ----------
+    match /attendance/{attendanceId} {
+      allow read: if isSignedIn() && notDisabled() && (
+        resource.data.userId == request.auth.uid ||
+        isSuperAdmin() ||
+        (resource.data.organizationId is string && isMemberOf(resource.data.organizationId))
+      );
+      // Presence and verification state are written only by the Vercel API.
+      // Officers may still materialize absences and manage fine metadata.
+      allow create: if isSignedIn() && notDisabled() &&
+        request.resource.data.status == 'ABSENT' &&
+        !('publicStatus' in request.resource.data) &&
+        request.resource.data.checkedInAt == null &&
+        request.resource.data.checkedOutAt == null &&
+        request.resource.data.recordedBy == request.auth.uid &&
+        request.resource.data.organizationId is string &&
+        (isSuperAdmin() || hasOrgPerm(request.resource.data.organizationId, 'manageAttendance'));
+      allow update: if isSignedIn() && notDisabled() &&
+        resource.data.organizationId is string &&
+        (isSuperAdmin() || hasOrgPerm(resource.data.organizationId, 'manageAttendance')) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'waived', 'waiverReason', 'waivedBy', 'waivedByName', 'waivedAt',
+          'paid', 'paidBy', 'paidByName', 'paidAt'
+        ]);
+      // Revocation changes state and appends audit; attendance history is never deleted.
+      allow delete: if false;
+    }
+
+    // ---------- Short-lived attendance credentials ----------
+    // The QR contains only a random document id. Issuance, scanner lookup, and
+    // consumption are server-only so device metadata is never exposed to peers.
+    match /attendanceCredentials/{credentialId} {
+      allow get: if isSuperAdmin() ||
+        (isSignedIn() && notDisabled() && resource.data.userId == request.auth.uid);
+      allow list: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create, update: if false;
+      allow delete: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid &&
+          resource.data.expiresAt < request.time);
+    }
+
+    match /attendanceCredentialStates/{userId} {
+      allow read, write: if false;
+    }
+
+    // ---------- Protected attendance verification workflow ----------
+    match /attendanceVerifications/{verificationId} {
+      allow read: if isSignedIn() && notDisabled() &&
+        canManageAttendance(resource.data.organizationId);
+      allow write: if false;
+    }
+
+    match /attendanceReviews/{reviewId} {
+      allow read: if isSignedIn() && notDisabled() &&
+        canManageAttendance(resource.data.organizationId);
+      allow write: if false;
+    }
+
+    // ---------- Active checking officers ----------
+    match /attendanceCheckingOfficers/{officerId} {
+      allow read: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() || isMemberOf(resource.data.organizationId)
+      );
+      allow write: if false;
+    }
+
+    // ---------- Immutable attendance audit ----------
+    match /attendanceAudit/{eventId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // ---------- Hidden anti-cheat evidence ----------
+    // Managers may append an immutable signal without being able to read the
+    // signal queue or the resulting investigation. A trusted Function performs
+    // aggregation into antiCheatCases.
+    match /antiCheatSignals/{signalId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    match /antiCheatCases/{caseId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    match /antiCheatRelationships/{relationshipId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    match /antiCheatRelationshipSignals/{signalId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // ---------- Privacy-conscious installation and login history ----------
+    match /deviceInstallations/{installationId} {
+      allow get: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.knownUserIds.hasAny([request.auth.uid]));
+      allow list: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    match /deviceSessions/{sessionId} {
+      allow read: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow update: if isSignedIn() && notDisabled() &&
+        resource.data.userId == request.auth.uid &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.sessionId == resource.data.sessionId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeenAt']) &&
+        request.resource.data.lastSeenAt == request.time;
+      allow create, delete: if false;
+    }
+
+    match /deviceAccountEvents/{deviceEventId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    match /deviceAttendanceEvents/{deviceEventId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // ---------- Private presence and integrity evidence ----------
+    match /attendanceLocationChecks/{checkId} {
+      allow get: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow list: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /integrityVotes/{voteId} {
+      allow get: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.voterId == request.auth.uid);
+      allow list: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // ---------- Attendance sessions (officer-controlled open/close state) ----------
+    match /attendanceSessions/{sessionId} {
+      allow read: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        (resource.data.organizationId is string && isMemberOf(resource.data.organizationId))
+      );
+      allow write: if false;
+    }
+
+    // ---------- Meetings ----------
+    match /meetings/{meetingId} {
+      allow read: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() || isMemberOf(resource.data.organizationId)
+      );
+      allow create: if isSignedIn() && notDisabled() &&
+        request.resource.data.organizationId is string &&
+        hasOrgPerm(request.resource.data.organizationId, 'createMeeting');
+      allow update: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        (resource.data.organizationId is string && hasOrgPerm(resource.data.organizationId, 'editMeeting'))
+      );
+      allow delete: if isSignedIn() && notDisabled() && (
+        isSuperAdmin() ||
+        (resource.data.organizationId is string && hasOrgPerm(resource.data.organizationId, 'deleteMeeting'))
+      );
+
+      match /participants/{participantId} {
+        function parentOrg() {
+          return get(/databases/$(database)/documents/meetings/$(meetingId)).data.organizationId;
+        }
+        allow read: if isSignedIn() && (isSuperAdmin() || isMemberOf(parentOrg()));
+        allow create: if isSignedIn() && notDisabled() &&
+          (isSuperAdmin() || hasOrgPerm(parentOrg(), 'manageMeetingParticipants'));
+        allow update: if isSignedIn() && notDisabled() && (
+          resource.data.userId == request.auth.uid ||
+          isSuperAdmin() ||
+          hasOrgPerm(parentOrg(), 'manageMeetingParticipants')
+        );
+        allow delete: if isSignedIn() && notDisabled() &&
+          (isSuperAdmin() || hasOrgPerm(parentOrg(), 'manageMeetingParticipants'));
+      }
+    }
+
+    // ---------- Notifications ----------
+    match /notifications/{notificationId} {
+      allow get, list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() && notDisabled() && (
+        request.resource.data.userId == request.auth.uid ||
+        isSuperAdmin() ||
+        (request.resource.data.organizationId is string && (
+          hasOrgPerm(request.resource.data.organizationId, 'manageNotifications') ||
+          hasOrgPerm(request.resource.data.organizationId, 'manageAttendance') ||
+          hasOrgPerm(request.resource.data.organizationId, 'createEvent') ||
+          hasOrgPerm(request.resource.data.organizationId, 'createMeeting') ||
+          hasOrgPerm(request.resource.data.organizationId, 'createAnnouncement') ||
+          canModerateOrgPosts(request.resource.data.organizationId)
+        ))
+      );
+      allow update: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+    }
+
+    // ---------- Private personal calendar ----------
+    // These entries are deliberately owner-only. Even a Super Admin cannot read
+    // another user's personal reminders or events through the client SDK.
+    match /personalCalendarItems/{itemId} {
+      function validPersonalItem() {
+        return request.resource.data.keys().hasAll([
+            'ownerId', 'kind', 'title', 'date', 'allDay', 'startTime', 'endTime',
+            'location', 'notes', 'createdAt', 'updatedAt'
+          ]) &&
+          request.resource.data.keys().hasOnly([
+            'ownerId', 'kind', 'title', 'date', 'allDay', 'startTime', 'endTime',
+            'location', 'notes', 'createdAt', 'updatedAt'
+          ]) &&
+          request.resource.data.ownerId == request.auth.uid &&
+          request.resource.data.kind in ['REMINDER', 'EVENT'] &&
+          request.resource.data.title is string &&
+          request.resource.data.title.size() > 0 &&
+          request.resource.data.title.size() <= 160 &&
+          request.resource.data.date is string &&
+          request.resource.data.date.size() == 10 &&
+          request.resource.data.allDay is bool &&
+          request.resource.data.startTime is string &&
+          request.resource.data.startTime.size() <= 5 &&
+          request.resource.data.endTime is string &&
+          request.resource.data.endTime.size() <= 5 &&
+          request.resource.data.location is string &&
+          request.resource.data.location.size() <= 240 &&
+          request.resource.data.notes is string &&
+          request.resource.data.notes.size() <= 4000;
+      }
+
+      allow get, list: if isSignedIn() && notDisabled() &&
+        resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn() && notDisabled() && validPersonalItem() &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isSignedIn() && notDisabled() &&
+        resource.data.ownerId == request.auth.uid &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'kind', 'title', 'date', 'allDay', 'startTime', 'endTime',
+          'location', 'notes', 'updatedAt'
+        ]) && validPersonalItem();
+      allow delete: if isSignedIn() && notDisabled() &&
+        resource.data.ownerId == request.auth.uid;
+    }
+
+    // ---------- Audit / activity logs ----------
+    match /auditLogs/{logId} {
+      allow read: if isSuperAdmin();
+      allow create: if isSignedIn() && notDisabled() && request.resource.data.actorId == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // ---------- Bug reports ----------
+    match /bugReports/{reportId} {
+      allow read: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.reporterId == request.auth.uid);
+      allow create: if isSignedIn() && notDisabled() &&
+        request.resource.data.reporterId == request.auth.uid &&
+        request.resource.data.status == 'OPEN' &&
+        request.resource.data.attachments.size() <= 8;
+      allow update: if isSuperAdmin();
+      allow delete: if false;
+    }
+
+    // ---------- Global settings ----------
+    match /settings/{settingId} {
+      allow read: if settingId == 'antiCheat' ? isSuperAdmin() : isSignedIn();
+      allow write: if isSuperAdmin();
+    }
+
+    // ---------- Default deny ----------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

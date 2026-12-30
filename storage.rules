@@ -1,0 +1,42 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn();
+    }
+
+    function validImage() {
+      return request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    // Profile pictures: users/{uid}/profile.jpg
+    match /users/{userId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == userId && validImage();
+    }
+
+    // Post images: posts/{orgId}/{fileName}
+    match /posts/{orgId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && validImage();
+    }
+
+    // Event images: events/{orgId}/{fileName}
+    match /events/{orgId}/{fileName} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && validImage();
+    }
+
+    // Everything else denied
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
